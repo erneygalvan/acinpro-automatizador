@@ -1,0 +1,14 @@
+[server]
+maxUploadSize = 200
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#0F62FE"
+backgroundColor = "#F4F8FD"
+secondaryBackgroundColor = "#E3EEFB"
+textColor = "#0F172A"
+font = "sans serif"
