@@ -17,15 +17,37 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from auth_privado import preparar_espacio_sesion, verificar_acceso_privado
+from gestor_expedientes import (
+    empaquetar_expediente_completo,
+    restaurar_expediente_desde_zip,
+)
 
 # ==============================================================================
 # CONFIGURACIÓN INICIAL DE PÁGINA Y CONTROL DE ACCESO PRIVADO
 # ==============================================================================
 st.set_page_config(
-    page_title="Automatizador ACINPRO v3.3",
+    page_title="Automatizador ACINPRO v3.5",
     page_icon="🎵",
     layout="wide",
     initial_sidebar_state="expanded",
+)
+
+# Advertencia preventiva en el navegador antes de cerrar o recargar la pestaña
+components.html(
+    """
+    <script>
+    (function() {
+        const parentWin = window.parent || window;
+        parentWin.addEventListener("beforeunload", function (e) {
+            const msg = "Antes de cerrar o salir, genera y descarga tu archivo .zip portable para no perder el avance ni poder retomarlo en Windows o Mac High Sierra.";
+            e.preventDefault();
+            e.returnValue = msg;
+            return msg;
+        });
+    })();
+    </script>
+    """,
+    height=0,
 )
 
 if not verificar_acceso_privado():
@@ -42,7 +64,6 @@ elif getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
 else:
     SRC_DIR = Path(__file__).resolve().parent
 
-# Aísla las carpetas de trabajo por sesión web y define ACINPRO_WORK_DIR
 BASE_DIR = preparar_espacio_sesion(SRC_DIR.parent)
 
 SOPORTES_DIR = BASE_DIR / "entrada_soportes"
@@ -204,6 +225,19 @@ def asegurar_columnas_yt(df: pd.DataFrame, mod_yt) -> pd.DataFrame:
     return df
 
 
+def listar_archivos_sesion(base_dir: Path) -> list[Path]:
+    """Lista todos los archivos activos en la sesión actual (incluyendo copias (Recuperado))."""
+    archivos = []
+    for sub in ("entrada", "entrada_soportes", "salida", "audios_origen"):
+        carp = base_dir / sub
+        if not carp.exists():
+            continue
+        for item in sorted(carp.rglob("*")):
+            if item.is_file() and "preview_cache" not in item.parts and not item.name.startswith("_temp_"):
+                archivos.append(item)
+    return archivos
+
+
 def inyectar_estilos_personalizados(cfg: dict) -> None:
     p = cfg["color_primario"]
     b = cfg["color_boton"]
@@ -297,24 +331,6 @@ def inyectar_estilos_personalizados(cfg: dict) -> None:
             margin-bottom: 0.18rem;
             color: #0F172A !important;
         }}
-        .step-done {{
-            border-left: 5px solid #16A34A;
-            background: #DCFCE7 !important;
-        }}
-        .step-ready {{
-            border-left: 5px solid {b};
-            background: {f} !important;
-        }}
-        .step-locked {{
-            border-left: 5px solid #94A3B8;
-            background: #E2E8F0 !important;
-            color: #64748B;
-        }}
-        .step-title {{
-            font-weight: 700;
-            font-size: 0.84rem;
-            margin-bottom: 0.15rem;
-        }}
         .tab-header-card {{
             background: {f} !important;
             border-left: 6px solid {p};
@@ -386,34 +402,43 @@ def inyectar_estilos_personalizados(cfg: dict) -> None:
             color: #475569;
             line-height: 1.45;
         }}
-        div[data-baseweb="tab-list"] {{
+        /* Barra de pestañas persistentes (st.radio horizontal estilizado) */
+        div[role="radiogroup"][aria-label="Navegación Principal"] {{
+            display: flex;
+            flex-wrap: wrap;
             gap: 0.42rem;
             background-color: #F1F5F9;
-            padding: 0.45rem;
+            padding: 0.48rem;
             border-radius: 12px;
-            flex-wrap: wrap;
+            margin-bottom: 0.8rem;
         }}
-        button[data-baseweb="tab"] {{
+        div[role="radiogroup"][aria-label="Navegación Principal"] > label {{
             background-color: #FFFFFF !important;
             border: 1.5px solid #93C5FD !important;
             border-radius: 9px !important;
             padding: 0.48rem 0.88rem !important;
             font-weight: 600 !important;
             color: #334155 !important;
-            transition: all 0.2s ease !important;
+            cursor: pointer !important;
+            margin: 0 !important;
+            transition: all 0.18s ease !important;
         }}
-        button[data-baseweb="tab"]:hover {{
+        div[role="radiogroup"][aria-label="Navegación Principal"] > label:hover {{
             border-color: {t} !important;
             color: {t} !important;
             transform: translateY(-1px);
         }}
-        button[data-baseweb="tab"][aria-selected="true"] {{
+        div[role="radiogroup"][aria-label="Navegación Principal"] > label:has(input:checked) {{
             background-color: {t} !important;
             color: #FFFFFF !important;
             border-color: {t} !important;
             box-shadow: 0 4px 10px rgba(0, 0, 0, 0.14) !important;
         }}
-        div[data-baseweb="tab-highlight"] {{
+        div[role="radiogroup"][aria-label="Navegación Principal"] > label:has(input:checked) p,
+        div[role="radiogroup"][aria-label="Navegación Principal"] > label:has(input:checked) span {{
+            color: #FFFFFF !important;
+        }}
+        div[role="radiogroup"][aria-label="Navegación Principal"] > label > div:first-child {{
             display: none !important;
         }}
         div.stButton > button[kind="primary"] {{
@@ -477,7 +502,6 @@ def tarjeta_pestana(titulo: str, descripcion: str, requisito: str, resultado: st
 
 
 def bloque_visual(titulo: str, subtitulo: str, color_borde: str, color_fondo: str) -> None:
-    """Separa visualmente cada bloque de la Pestaña 4 con su propia banda de color."""
     st.markdown(
         f"""
         <div class="bloque-seccion" style="background:{color_fondo}; border:1px solid {color_borde}44; border-left:7px solid {color_borde};">
@@ -519,21 +543,31 @@ if "cfg" not in st.session_state:
 cfg = st.session_state["cfg"]
 
 ruta_docx_local = ENTRADA_DIR / "declaracion.docx"
+ruta_docx_rec = ENTRADA_DIR / "declaracion (Recuperado).docx"
 ruta_plantilla_local = PLANTILLAS_DIR / "FO-A-05_base.xlsx"
 ruta_qa_local = SALIDA_DIR / "reporte_qa.xlsx"
+ruta_qa_rec = SALIDA_DIR / "reporte_qa (Recuperado).xlsx"
 ruta_json_extraido = SALIDA_DIR / "01_catalogo_extraido.json"
 ruta_yt_local = SALIDA_DIR / "reporte_youtube_links.xlsx"
 ruta_yt_aprob_local = SALIDA_DIR / "reporte_youtube_aprobadas.xlsx"
 
-if "datos_extraidos" not in st.session_state and ruta_json_extraido.exists():
-    try:
-        st.session_state["datos_extraidos"] = json.loads(ruta_json_extraido.read_text(encoding="utf-8"))
-    except Exception:
-        pass
+if "datos_extraidos" not in st.session_state:
+    if ruta_json_extraido.exists():
+        try:
+            st.session_state["datos_extraidos"] = json.loads(ruta_json_extraido.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    elif ruta_docx_local.exists() or ruta_docx_rec.exists():
+        try:
+            _doc_obj = ruta_docx_rec if ruta_docx_rec.exists() else ruta_docx_local
+            st.session_state["datos_extraidos"] = mod_parse.extraer_declaracion(_doc_obj)
+        except Exception:
+            pass
 
-if "df_qa" not in st.session_state and ruta_qa_local.exists():
+if "df_qa" not in st.session_state and (ruta_qa_local.exists() or ruta_qa_rec.exists()):
     try:
-        socio_cargado, df_cargado = mod_excel.cargar_datos_para_planillas(ruta_qa_local)
+        _qa_obj = ruta_qa_rec if ruta_qa_rec.exists() else ruta_qa_local
+        socio_cargado, df_cargado = mod_excel.cargar_datos_para_planillas(_qa_obj)
         st.session_state["df_qa"] = df_cargado
         st.session_state["socio"] = socio_cargado
     except Exception:
@@ -552,10 +586,24 @@ if "editor_yt_ver" not in st.session_state:
 if "preview_pos" not in st.session_state:
     st.session_state["preview_pos"] = 0
 
+if "tab_activa_idx" not in st.session_state:
+    st.session_state["tab_activa_idx"] = 1
+
 # ==============================================================================
-# BARRA LATERAL: PERSONALIZACIÓN, COLORES, FLUJO Y SESIÓN
+# BARRA LATERAL: PERSONALIZACIÓN, PROYECTO PORTABLE (.ZIP), RECUPERACIÓN Y CIERRE
 # ==============================================================================
 with st.sidebar:
+    if st.session_state.get("_estado_recuperacion_activa"):
+        _etq_rec = st.session_state.get("_etiqueta_sesion_recuperada", "Expediente (Recuperado)")
+        _arch_rec = st.session_state.get("_archivos_recuperados_lista", [])
+        _lista_rec_md = "\n".join(f"- `{x}`" for x in _arch_rec) if _arch_rec else "- *(Sin documentos Office nuevos)*"
+        st.info(
+            f"🗂️ **Sesión en recuperación temporal:** `{_etq_rec}`\n\n"
+            "⚠️ Este expediente es **temporal de recuperación** (estilo Office). "
+            "Si cierras o recargas en la nube sin exportar, se perderá; descarga un nuevo **.zip** al terminar.\n\n"
+            f"**Archivos (Recuperado) generados:**\n{_lista_rec_md}"
+        )
+
     st.markdown("## 🎨 Personalización y Marca")
     cfg["titulo_app"] = st.text_input(
         "Nombre del aplicativo / estudio",
@@ -612,6 +660,83 @@ with st.sidebar:
         st.success("Configuración guardada.")
 
     st.divider()
+    st.markdown("## 💼 Proyecto / Expediente Portable (.zip)")
+    _nombre_cli_exp = cfg.get("nombre_cliente", "").strip() or "ACINPRO"
+
+    if st.button(
+        "📦 Preparar Expediente Completo (.zip)",
+        use_container_width=True,
+        key="btn_prep_exp_zip",
+        help="Empaqueta planillas, declaración, reportes QA/YouTube, soportes y MP3 en un único .zip portable.",
+    ):
+        _zb, _zn, _zc = empaquetar_expediente_completo(BASE_DIR, _nombre_cli_exp)
+        st.session_state["_exp_zip_bytes"] = _zb
+        st.session_state["_exp_zip_name"] = _zn
+        st.session_state["_exp_zip_cnt"] = _zc
+
+    if st.session_state.get("_exp_zip_bytes"):
+        _c = st.session_state.get("_exp_zip_cnt", {})
+        st.caption(
+            f"Listo: {_c.get('word', 0)} Word · {_c.get('excel', 0)} Excel · "
+            f"{_c.get('mp3', 0)} MP3 · {_c.get('soportes', 0)} soportes"
+        )
+        st.download_button(
+            label="⬇️ Descargar TODO el expediente (.zip)",
+            data=st.session_state["_exp_zip_bytes"],
+            file_name=st.session_state["_exp_zip_name"],
+            mime="application/zip",
+            use_container_width=True,
+            key="dl_exp_completo_zip",
+        )
+
+    with st.expander("📂 Retomar proyecto previo (.zip)", expanded=False):
+        _up_exp = st.file_uploader(
+            "Sube un EXPEDIENTE_ACINPRO_*.zip guardado antes",
+            type=["zip"],
+            key="up_restaurar_exp_zip",
+        )
+        if _up_exp is not None and st.button(
+            "🔄 Restaurar expediente en sesión",
+            use_container_width=True,
+            key="btn_restaurar_zip",
+        ):
+            _res_rest = restaurar_expediente_desde_zip(_up_exp.getvalue(), BASE_DIR, marcar_recuperado=True)
+            st.session_state["_estado_recuperacion_activa"] = True
+            st.session_state["_etiqueta_sesion_recuperada"] = _res_rest.get(
+                "etiqueta_sesion", "Expediente (Recuperado)"
+            )
+            st.session_state["_archivos_recuperados_lista"] = _res_rest.get("recuperados_creados", [])
+            st.session_state.pop("datos_extraidos", None)
+            st.session_state.pop("df_qa", None)
+            st.session_state.pop("df_yt_links", None)
+            st.success(f"Restaurados {_res_rest['archivos_restaurados']} archivos en modo recuperación temporal.")
+            st.rerun()
+
+    _archivos_sesion_act = listar_archivos_sesion(BASE_DIR)
+    with st.expander(f"📁 Archivos en esta sesión ({len(_archivos_sesion_act)})", expanded=bool(st.session_state.get("_estado_recuperacion_activa"))):
+        if not _archivos_sesion_act:
+            st.caption("Aún no hay archivos cargados en esta sesión.")
+        else:
+            for _item_s in _archivos_sesion_act:
+                _rel_s = _item_s.relative_to(BASE_DIR).as_posix()
+                st.write(f"- `{_rel_s}`")
+            _archivos_rec_paths = [p for p in _archivos_sesion_act if "(Recuperado)" in p.name]
+            if _archivos_rec_paths:
+                _sel_rec_dl = st.selectbox(
+                    "Descargar copia (Recuperado)",
+                    options=_archivos_rec_paths,
+                    format_func=lambda p: p.name,
+                    key="sel_dl_recuperado",
+                )
+                st.download_button(
+                    label=f"⬇️ Descargar {_sel_rec_dl.name}",
+                    data=_sel_rec_dl.read_bytes(),
+                    file_name=_sel_rec_dl.name,
+                    use_container_width=True,
+                    key="btn_dl_recuperado_ind",
+                )
+
+    st.divider()
     st.markdown("## 🔐 Control de Flujo y Sesión")
     modo_experto = st.toggle(
         "Desbloquear todos los pasos (Modo Experto)",
@@ -619,9 +744,34 @@ with st.sidebar:
         help="Desactivado por defecto para evitar errores de secuencia. Actívalo solo si necesitas saltar pasos.",
     )
 
-    if st.button("🚪 Cerrar sesión privada", use_container_width=True):
-        st.session_state["autenticado_acinpro"] = False
-        st.rerun()
+    if not st.session_state.get("_confirmar_cierre_sesion", False):
+        if st.button("🚪 Cerrar / Salir de la sesión", use_container_width=True, key="btn_solicitar_cierre"):
+            st.session_state["_confirmar_cierre_sesion"] = True
+            st.rerun()
+    else:
+        st.warning(
+            "⚠️ **Vas a cerrar o salir de la sesión.** En la nube los archivos temporales se pierden al cerrar. "
+            "Crea y descarga tu **archivo .zip portable** antes de salir para retomarlo en **Windows** o **Mac High Sierra**."
+        )
+        _zcb, _zcn, _ = empaquetar_expediente_completo(BASE_DIR, _nombre_cli_exp)
+        st.download_button(
+            label="📦 Generar y descargar .zip portable ahora",
+            data=_zcb,
+            file_name=_zcn,
+            mime="application/zip",
+            use_container_width=True,
+            key="dl_zip_antes_de_cerrar",
+        )
+        _col_c1, _col_c2 = st.columns(2)
+        with _col_c1:
+            if st.button("✅ Cerrar ahora", use_container_width=True, key="btn_confirmar_salir"):
+                st.session_state["autenticado_acinpro"] = False
+                st.session_state["_confirmar_cierre_sesion"] = False
+                st.rerun()
+        with _col_c2:
+            if st.button("↩️ Cancelar", use_container_width=True, key="btn_cancelar_cierre"):
+                st.session_state["_confirmar_cierre_sesion"] = False
+                st.rerun()
 
     st.caption(f"📁 Espacio de sesión: `{BASE_DIR.name}`")
     st.caption(f"🖥️ Sistema: `{platform.system()}`")
@@ -650,6 +800,9 @@ desbloq_p4 = paso2_ok or modo_experto
 # ENCABEZADO VISUAL Y BARRA DE PROGRESO (STEPPER)
 # ==============================================================================
 cliente_visible = cfg["nombre_cliente"].strip() or "Sin cliente asignado"
+if st.session_state.get("_estado_recuperacion_activa") and "(Recuperado)" not in cliente_visible:
+    cliente_visible = f"{cliente_visible} (Recuperado)"
+
 maquina_visible = cfg["nombre_maquina"].strip() or host_auto
 fecha_hoy = datetime.now().strftime("%d/%m/%Y")
 
@@ -715,22 +868,32 @@ st.markdown(
 )
 
 # ==============================================================================
-# PESTAÑAS CON INDICADORES VISUALES DE ESTADO
+# NAVEGACIÓN PERSISTENTE POR PESTAÑAS (NO REINICIA A PESTAÑA 0 AL HACER RERUN)
 # ==============================================================================
-lbl_t0 = "✅ 0. Digitalizar Fotos/PDF" if paso0_ok else "📸 0. Digitalizar Fotos/PDF"
-lbl_t1 = "✅ 1. Cargar Expediente" if paso1_ok else "🔓 1. Cargar Expediente"
-lbl_t2 = ("✅" if paso2_ok else ("🔓" if desbloq_p2 else "🔒")) + " 2. Buscar ISRC"
-lbl_t3 = ("✅" if paso3_ok else ("🔓" if desbloq_p3 else "🔒")) + " 3. Planillas y Declaración"
-lbl_t4 = ("✅" if paso4_ok else ("🔓" if desbloq_p4 else "🔒")) + " 4. Música → MP3 y ZIP"
-lbl_t5 = "🔎 5. Auditar Planilla Excel"
-lbl_t6 = "📘 6. Guía Visual y Ayuda"
+etiquetas_tabs = [
+    "✅ 0. Digitalizar Fotos/PDF" if paso0_ok else "📸 0. Digitalizar Fotos/PDF",
+    "✅ 1. Cargar Expediente" if paso1_ok else "🔓 1. Cargar Expediente",
+    ("✅" if paso2_ok else ("🔓" if desbloq_p2 else "🔒")) + " 2. Buscar ISRC",
+    ("✅" if paso3_ok else ("🔓" if desbloq_p3 else "🔒")) + " 3. Planillas y Declaración",
+    ("✅" if paso4_ok else ("🔓" if desbloq_p4 else "🔒")) + " 4. Música → MP3 y ZIP",
+    "🔎 5. Auditar Planilla Excel",
+    "📘 6. Guía Visual y Ayuda",
+]
 
-tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([lbl_t0, lbl_t1, lbl_t2, lbl_t3, lbl_t4, lbl_t5, lbl_t6])
+idx_tab_sel = st.radio(
+    "Navegación Principal",
+    options=list(range(len(etiquetas_tabs))),
+    index=int(st.session_state.get("tab_activa_idx", 1)),
+    format_func=lambda i: etiquetas_tabs[i],
+    horizontal=True,
+    label_visibility="collapsed",
+)
+st.session_state["tab_activa_idx"] = idx_tab_sel
 
 # ==============================================================================
 # PESTAÑA 0: DIGITALIZADOR (FOTOS Y PDFs → BORRADOR declaracion.docx)
 # ==============================================================================
-with tab0:
+if idx_tab_sel == 0:
     tarjeta_pestana(
         "Paso 0 (Opcional): Digitalizar Fotos de Carátulas y PDFs → Borrador declaracion.docx",
         "Lee PDFs digitales, PDFs escaneados y fotografías (carátulas, capturas, listas) para generar un borrador editable en formato DJ-ACINPRO-01.",
@@ -1015,7 +1178,7 @@ with tab0:
 # ==============================================================================
 # PESTAÑA 1: CARGAR Y OPTIMIZAR DECLARACIÓN
 # ==============================================================================
-with tab1:
+elif idx_tab_sel == 1:
     tarjeta_pestana(
         "Paso 1: Carga de archivos base y optimización de la declaración",
         "Lee la declaración juramentada (.docx), extrae los álbumes, canciones e instrumentos, y verifica la plantilla oficial FO-A-05.",
@@ -1051,13 +1214,15 @@ with tab1:
             st.rerun()
 
     with b2:
-        if st.button("📂 Recargar declaracion.docx de la sesión", disabled=(not ruta_docx_local.exists()), use_container_width=True):
-            datos = mod_parse.extraer_declaracion(ruta_docx_local)
+        _tiene_doc_sesion = ruta_docx_local.exists() or ruta_docx_rec.exists()
+        if st.button("📂 Recargar declaracion.docx de la sesión", disabled=(not _tiene_doc_sesion), use_container_width=True):
+            _doc_cargar = ruta_docx_rec if ruta_docx_rec.exists() else ruta_docx_local
+            datos = mod_parse.extraer_declaracion(_doc_cargar)
             mod_parse.guardar_extraccion(datos, SALIDA_DIR)
             st.session_state["datos_extraidos"] = datos
             if datos["socio"].get("nombre"):
                 st.session_state["cfg"]["nombre_cliente"] = datos["socio"]["nombre"]
-            st.toast(f"✅ Cargadas {len(datos['pistas'])} pistas")
+            st.toast(f"✅ Cargadas {len(datos['pistas'])} pistas desde {_doc_cargar.name}")
             st.rerun()
 
     if paso1_ok:
@@ -1105,12 +1270,12 @@ with tab1:
 
         st.dataframe(pd.DataFrame(d["pistas"]), use_container_width=True)
     else:
-        st.info("👆 Sube tu archivo `declaracion.docx` arriba (o genéralo desde el Paso 0) para desbloquear el Paso 2.")
+        st.info("👆 Sube tu archivo `declaracion.docx` arriba (o retoma un `.zip` en la barra lateral) para desbloquear el Paso 2.")
 
 # ==============================================================================
 # PESTAÑA 2: BUSCAR ISRC Y METADATOS
 # ==============================================================================
-with tab2:
+elif idx_tab_sel == 2:
     tarjeta_pestana(
         "Paso 2: Búsqueda automática de códigos ISRC, duración y año",
         "Consulta cada canción en la API gratuita de Deezer y usa MusicBrainz como respaldo para llenar el semáforo de calidad QA.",
@@ -1171,7 +1336,7 @@ with tab2:
 # ==============================================================================
 # PESTAÑA 3: REVISIÓN QA, PLANILLAS FO-A-05 (14 MÁX.) Y DECLARACIÓN FINAL
 # ==============================================================================
-with tab3:
+elif idx_tab_sel == 3:
     tarjeta_pestana(
         "Paso 3: Revisión QA, generación de Planillas FO-A-05 y Declaración Final",
         "Permite corregir filas amarillas/rojas, divide automáticamente cualquier álbum que supere 14 renglones en Parte 1 / Parte 2 y separa planillas por Participación.",
@@ -1263,7 +1428,7 @@ with tab3:
 # ==============================================================================
 # PESTAÑA 4: BÚSQUEDA ANTI-COLADAS, APROBACIÓN, PRE-ESCUCHA, MP3 + APIC Y ZIP
 # ==============================================================================
-with tab4:
+elif idx_tab_sel == 4:
     tarjeta_pestana(
         "Paso 4: Búsqueda Anti-Coladas, Mesa de Aprobación con Pre-escucha, MP3 con Portada APIC y ZIP",
         "Busca con doble candado (Artista ≥ 85 % y Título ≥ 85 % para auto-aprobar), permite filtrar/marcar/escuchar audios antes de vaciar el Excel aprobado y convierte a MP3 etiquetado.",
@@ -1276,9 +1441,6 @@ with tab4:
     else:
         st.error("❌ Falta FFmpeg. Ejecuta: `pip install imageio-ffmpeg`")
 
-    # ==========================================================================
-    # BLOQUE 1 (AZUL): BÚSQUEDA MULTIPLATAFORMA ANTI-COLADAS
-    # ==========================================================================
     bloque_visual(
         "🔵 BLOQUE 1 — Búsqueda Multiplataforma Inteligente (Anti-Coladas)",
         "Bloquea ISRC de filas rojas, descarta previews de 30s/videos largos y exige doble candado Artista + Título. Auto-aprueba únicamente coincidencia estricta ≥ 85 %.",
@@ -1357,9 +1519,6 @@ with tab4:
             st.toast(f"✅ Búsqueda lista: {aprob_auto}/{len(df_yt)} auto-aprobadas (≥85%)")
             st.rerun()
 
-    # ==========================================================================
-    # BLOQUE 2 (ÁMBAR): MESA DE APROBACIÓN, FILTROS, PRE-ESCUCHA Y EXCEL APROBADAS
-    # ==========================================================================
     bloque_visual(
         "🟠 BLOQUE 2 — Mesa de Aprobación, Pre-escucha de Audio y Exportación de Excel Limpio",
         "Aprueba o quita canciones individualmente o por grupos/filtros, escucha los audios dudosos con el reproductor integrado y exporta el Excel solo con aprobadas antes de descargar MP3.",
@@ -1510,9 +1669,6 @@ with tab4:
             st.session_state["df_yt_links"].loc[df_edit_vista.index, "youtube_url"] = df_edit_vista["youtube_url"].values
             df_yt_full = st.session_state["df_yt_links"]
 
-        # ======================================================================
-        # PANEL DE PRE-ESCUCHA INTEGRADO (JUSTO DEBAJO DE LA TABLA)
-        # ======================================================================
         st.markdown("### 🎧 Pre-escucha rápida antes de vaciar al Excel")
         solo_pend_prev = st.checkbox(
             "Navegar solo por canciones pendientes de aprobar (desmarcadas)",
@@ -1593,15 +1749,15 @@ with tab4:
                         <strong>Estado actual:</strong> {est_aprob_txt} ({fila_act.get('confianza_busqueda', '')})<br>
                         <hr style="margin:0.4rem 0;">
                         <strong>📄 Declarado en expediente:</strong><br>
-                        • <b>Álbum:</b> {fila_act.get('album', '')} ({fila_act.get('instrumento', '')})<br>
-                        • <b>Artista:</b> {fila_act.get('artista', '')}<br>
-                        • <b>Canción:</b> {tit_decl} | <b>Duración QA:</b> {fila_act.get('duracion', 'N/A')}<br>
+- <b>Álbum:</b> {fila_act.get('album', '')} ({fila_act.get('instrumento', '')})<br>
+- <b>Artista:</b> {fila_act.get('artista', '')}<br>
+- <b>Canción:</b> {tit_decl} | <b>Duración QA:</b> {fila_act.get('duracion', 'N/A')}<br>
                         <hr style="margin:0.4rem 0;">
                         <strong>🔎 Encontrado en {fila_act.get('fuente_audio', 'N/A')}:</strong><br>
-                        • <b>Título:</b> {fila_act.get('youtube_titulo', '')}<br>
-                        • <b>Canal:</b> {fila_act.get('youtube_canal', '')}<br>
-                        • <b>Duración:</b> {fila_act.get('youtube_duracion', 'N/A')} (Δ {fila_act.get('diferencia_seg', 'N/A')}s)<br>
-                        • <b>Coincidencia:</b> Artista {fila_act.get('score_artista', 0)}% | Título {fila_act.get('score_titulo', 0)}%
+- <b>Título:</b> {fila_act.get('youtube_titulo', '')}<br>
+- <b>Canal:</b> {fila_act.get('youtube_canal', '')}<br>
+- <b>Duración:</b> {fila_act.get('youtube_duracion', 'N/A')} (Δ {fila_act.get('diferencia_seg', 'N/A')}s)<br>
+- <b>Coincidencia:</b> Artista {fila_act.get('score_artista', 0)}% | Título {fila_act.get('score_titulo', 0)}%
                     </div>
                     """,
                     unsafe_allow_html=True,
@@ -1675,9 +1831,6 @@ with tab4:
                     use_container_width=True,
                 )
 
-    # ==========================================================================
-    # BLOQUE 3 (VERDE ESMERALDA): CONVERSIÓN POR LOTE A MP3 + PORTADA APIC
-    # ==========================================================================
     bloque_visual(
         "🟢 BLOQUE 3 — Conversión por Lote a MP3 + Etiquetas ID3 + Carátula APIC (Solo Aprobadas)",
         "Descarga y etiqueta únicamente las canciones marcadas con ✅ Aprobar en el Bloque 2, guardándolas en carpetas 'ÁLBUM - PARTICIPACIÓN'.",
@@ -1731,9 +1884,6 @@ with tab4:
     else:
         st.caption("Se habilitará cuando existan canciones aprobadas en el Bloque 2.")
 
-    # ==========================================================================
-    # BLOQUE 4 (VIOLETA): DESCARGA INDIVIDUAL (1 ENLACE)
-    # ==========================================================================
     bloque_visual(
         "🟣 BLOQUE 4 — Conversión Individual (1 enlace directo)",
         "Pega un enlace puntual de YouTube, YouTube Music, SoundCloud, Spotify o Deezer para convertirlo a MP3 etiquetado con portada APIC.",
@@ -1776,9 +1926,6 @@ with tab4:
         st.toast(f"✅ MP3 listo: {vista_previa}.mp3")
         st.success(f"✅ Archivo creado: `{Path(res_ind['archivo_mp3']).name}` ({res_ind['duracion_mp3']} | Portada APIC: {res_ind.get('caratula_apic', 'SI')})")
 
-    # ==========================================================================
-    # BLOQUE 5 (CIAN): ETIQUETAR MP3 LOCALES SUBIDOS O EN audios_origen/
-    # ==========================================================================
     bloque_visual(
         "🩵 BLOQUE 5 — Etiquetar e Incrustar Portada en MP3 Existentes",
         "Sube archivos MP3 (o un .zip con carpetas por álbum) para emparejarlos contra el reporte QA, renombrarlos e incrustarles carátula APIC.",
@@ -1827,9 +1974,6 @@ with tab4:
         st.success(f"Informe generado: `{ruta_rep.name}`.")
         st.dataframe(df_aud, use_container_width=True)
 
-    # ==========================================================================
-    # BLOQUE 6 (PIZARRA OSCURO): EMPAQUETAR Y DESCARGAR ZIP
-    # ==========================================================================
     bloque_visual(
         "⚫ BLOQUE 6 — Empaquetar y Descargar MP3 en .zip (por Álbum y Participación)",
         "Reúne las carpetas 'ÁLBUM - PARTICIPACIÓN' generadas en un único archivo .zip listo para descargar en tu Mac o PC.",
@@ -1889,7 +2033,7 @@ with tab4:
 # ==============================================================================
 # PESTAÑA 5: AUDITORÍA INDEPENDIENTE DE PLANILLA FO-A-05
 # ==============================================================================
-with tab5:
+elif idx_tab_sel == 5:
     tarjeta_pestana(
         "Herramienta independiente: Auditoría de códigos ISRC en una Planilla FO-A-05 ya diligenciada",
         "Cruza cada código ISRC de un Excel existente contra Deezer y MusicBrainz para detectar códigos invertidos, duplicados o diferencias de duración.",
@@ -1934,7 +2078,7 @@ with tab5:
 # ==============================================================================
 # PESTAÑA 6: GUÍA VISUAL, REGLAS ANTI-COLADAS Y CENTRO DE AYUDA
 # ==============================================================================
-with tab6:
+elif idx_tab_sel == 6:
     tarjeta_pestana(
         "Guía Visual de Uso, Reglas Anti-Coladas y Centro de Ayuda",
         "Manual interactivo completo para operar el aplicativo de principio a fin, resolver dudas frecuentes y verificar el estado técnico del entorno.",
@@ -1987,23 +2131,23 @@ with tab6:
         st.markdown(
             """
             **Qué hace cada bloque por color en la Pestaña 4:**
-            * 🔵 **Azul (Bloque 1):** búsqueda multiplataforma en paralelo (ISRC verificado → YouTube Music → YouTube → SoundCloud).
-            * 🟠 **Ámbar (Bloque 2):** mesa de aprobación con filtros, botones masivos, **pre-escucha integrada** (`◀ Anterior / Siguiente ▶`) y exportación separada del Excel limpio (`reporte_youtube_aprobadas.xlsx`).
-            * 🟢 **Verde (Bloque 3):** descarga y etiquetado MP3 + portada APIC **únicamente de las canciones con `✅ Aprobar`**.
-            * 🟣 **Violeta (Bloque 4):** conversión rápida de **1 enlace puntual** (YouTube, YT Music, SoundCloud, Spotify o Deezer).
-            * 🩵 **Cian (Bloque 5):** etiquetado y portada para MP3 existentes subidos o en `audios_origen/`.
-            * ⚫ **Pizarra (Bloque 6):** empaquetado final en `.zip` por carpetas `ÁLBUM - PARTICIPACIÓN`.
+- 🔵 **Azul (Bloque 1):** búsqueda multiplataforma en paralelo (ISRC verificado → YouTube Music → YouTube → SoundCloud).
+- 🟠 **Ámbar (Bloque 2):** mesa de aprobación con filtros, botones masivos, **pre-escucha integrada** (`◀ Anterior / Siguiente ▶`) y exportación separada del Excel limpio (`reporte_youtube_aprobadas.xlsx`).
+- 🟢 **Verde (Bloque 3):** descarga y etiquetado MP3 + portada APIC **únicamente de las canciones con `✅ Aprobar`**.
+- 🟣 **Violeta (Bloque 4):** conversión rápida de **1 enlace puntual** (YouTube, YT Music, SoundCloud, Spotify o Deezer).
+- 🩵 **Cian (Bloque 5):** etiquetado y portada para MP3 existentes subidos o en `audios_origen/`.
+- ⚫ **Pizarra (Bloque 6):** empaquetado final en `.zip` por carpetas `ÁLBUM - PARTICIPACIÓN`.
             """
         )
     with col_b2:
         st.markdown(
             """
             **Cómo evita canciones coladas el motor v3.0:**
-            * **Doble candado obligatorio:** exige coincidencia separada de **Artista (`≥ 65 %`)** y **Título (`≥ 70 %`)**; rechaza coincidencias de un solo apellido (ej. *Irma Serrano* por *Jairo Serrano*).
-            * **Auto-aprobación estricta (`🟢 ALTA`):** solo marca `✅` automáticamente cuando hay ISRC verificado o **Artista `≥ 85 %` y Título `≥ 85 %`**. Las `🟡 MEDIA` arrancan desmarcadas para que las escuches primero.
-            * **Protección de filas rojas:** ignora ISRC heredados de filas `ROJO_REVISAR` para no traer artistas equivocados.
-            * **Filtro de duración:** descarta previews de `0:30` de SoundCloud, *Shorts* (`< 1:30`) y mezclas largas (`> 9:30`), salvo mosaicos/DVD.
-            * **Sin duplicados por álbum:** impide asignar el mismo video a dos canciones distintas del mismo disco.
+- **Doble candado obligatorio:** exige coincidencia separada de **Artista (`≥ 65 %`)** y **Título (`≥ 70 %`)**; rechaza coincidencias de un solo apellido (ej. *Irma Serrano* por *Jairo Serrano*).
+- **Auto-aprobación estricta (`🟢 ALTA`):** solo marca `✅` automáticamente cuando hay ISRC verificado o **Artista `≥ 85 %` y Título `≥ 85 %`**. Las `🟡 MEDIA` arrancan desmarcadas para que las escuches primero.
+- **Protección de filas rojas:** ignora ISRC heredados de filas `ROJO_REVISAR` para no traer artistas equivocados.
+- **Filtro de duración:** descarta previews de `0:30` de SoundCloud, *Shorts* (`< 1:30`) y mezclas largas (`> 9:30`), salvo mosaicos/DVD.
+- **Sin duplicados por álbum:** impide asignar el mismo video a dos canciones distintas del mismo disco.
             """
         )
 
@@ -2014,59 +2158,32 @@ with tab6:
         st.markdown(
             """
             **Candados de flujo**
-            * 🔒 **Bloqueado:** falta completar el paso anterior.
-            * 🔓 **Listo:** prerrequisito cumplido.
-            * ✅ **Completado:** archivo generado en sesión.
+- 🔒 **Bloqueado:** falta completar el paso anterior.
+- 🔓 **Listo:** prerrequisito cumplido.
+- ✅ **Completado:** archivo generado en sesión.
             """
         )
     with l2:
         st.markdown(
             """
             **Semáforo QA (Paso 2)**
-            * 🟢 **VERDE:** ISRC y duración confirmados.
-            * 🟡 **AMARILLO:** revisar año o versión.
-            * 🔴 **ROJO:** no hallado en API; completar manual.
+- 🟢 **VERDE:** ISRC y duración confirmados.
+- 🟡 **AMARILLO:** revisar año o versión.
+- 🔴 **ROJO:** no hallado en API; completar manual.
             """
         )
     with l3:
         st.markdown(
             """
             **Confianza de audio (Paso 4)**
-            * 🟢 **ALTA:** auto-aprobada (`≥ 85 %` o ISRC válido).
-            * 🟡 **MEDIA:** pre-escuchar antes de marcar `✅`.
-            * ⚫ **NO ENCONTRADO:** pegar enlace manual o re-buscar.
+- 🟢 **ALTA:** auto-aprobada (`≥ 85 %` o ISRC válido).
+- 🟡 **MEDIA:** pre-escuchar antes de marcar `✅`.
+- ⚫ **NO ENCONTRADO:** pegar enlace manual o re-buscar.
             """
         )
 
     st.divider()
-    st.subheader("❓ 4. Preguntas frecuentes y solución rápida")
-    with st.expander("¿Cómo organizo fotos y PDFs en un .zip para el Paso 0?"):
-        st.write(
-            "Crea una subcarpeta por álbum con formato `ARTISTA - ALBUM` (ejemplo: `FARID ORTIZ - PONTE LAS PILAS/`) "
-            "y guarda allí la portada, la contraportada y cualquier certificación PDF de ese disco. Comprime todo en `.zip` y súbelo en la Pestaña 0. "
-            "Los archivos que contengan `cedula`, `rut` o `identidad` se omiten automáticamente del escaneo musical."
-        )
-    with st.expander("¿Por qué algunas canciones aparecen desmarcadas (⬜) después de buscar en la Pestaña 4?"):
-        st.write(
-            "Por diseño anti-coladas: únicamente las pistas con coincidencia estricta de Artista ≥ 85 % y Título ≥ 85 % (o ISRC verificado) "
-            "se aprueban solas. Usa el filtro `Solo desmarcadas (⬜)` y el panel de **Pre-escucha** (`◀ Anterior / Siguiente ▶`) "
-            "para verificar en segundos si el audio corresponde antes de pulsar `💾 Guardar / Exportar Excel solo con canciones aprobadas`."
-        )
-    with st.expander("¿Puedo pegar enlaces de Spotify o Deezer en la Pestaña 4?"):
-        st.write(
-            "Sí. Tanto en la tabla (columna `youtube_url`), en el panel de pre-escucha (enlace manual) como en el Bloque 4 (individual), "
-            "si pegas un link de `open.spotify.com/track/...` o `deezer.com/track/...`, el sistema extrae el ISRC, metadatos y carátula "
-            "y localiza automáticamente el Art Track oficial equivalente para descargarlo a MP3."
-        )
-    with st.expander("¿Qué pasa si un álbum tiene más de 14 canciones o varios instrumentos?"):
-        st.write(
-            "La planilla oficial FO-A-05 solo admite 14 renglones por hoja. El sistema divide automáticamente cualquier producción "
-            "en `PARTE 1 DE 2`, `PARTE 2 DE 2`, etc., y si una pista tiene participación compuesta (ej. `CONGAS; CAJA`), genera "
-            "una planilla y carpeta de MP3 independiente para cada participación."
-        )
-
-    st.divider()
-    st.subheader("🩺 5. Diagnóstico técnico del entorno y mantenimiento")
+    st.subheader("🩺 4. Diagnóstico técnico del entorno y mantenimiento")
     preview_cache_dir = SALIDA_DIR / "preview_cache"
     archivos_prev = list(preview_cache_dir.glob("*")) if preview_cache_dir.exists() else []
     tam_prev_mb = sum(p.stat().st_size for p in archivos_prev if p.is_file()) / (1024 * 1024)
@@ -2077,9 +2194,9 @@ with tab6:
         {"Elemento": "Cliente activo", "Estado": f"👤 {cliente_visible}", "Detalle": "Configurable en la barra lateral izquierda"},
         {"Elemento": "OCR Fotos (RapidOCR)", "Estado": "✅ Operativo" if motores_ocr["rapidocr"] else "❌ No instalado", "Detalle": "rapidocr-onnxruntime"},
         {"Elemento": "PDF Digital / Escaneado", "Estado": "✅ Operativo" if (motores_ocr["pypdf"] and motores_ocr["pypdfium2"]) else "⚠️ Parcial", "Detalle": "pypdf + pypdfium2"},
-        {"Elemento": "Declaración Word", "Estado": "✅ Lista" if ruta_docx_local.exists() else "⏳ Pendiente", "Detalle": ruta_docx_local.name},
+        {"Elemento": "Declaración Word", "Estado": "✅ Lista" if (ruta_docx_local.exists() or ruta_docx_rec.exists()) else "⏳ Pendiente", "Detalle": ruta_docx_rec.name if ruta_docx_rec.exists() else ruta_docx_local.name},
         {"Elemento": "Plantilla FO-A-05", "Estado": "✅ Lista" if plantilla_ok else "⏳ Pendiente", "Detalle": ruta_plantilla_local.name},
-        {"Elemento": "Reporte QA (ISRC)", "Estado": "✅ Generado" if ruta_qa_local.exists() else "⏳ Pendiente", "Detalle": ruta_qa_local.name},
+        {"Elemento": "Reporte QA (ISRC)", "Estado": "✅ Generado" if (ruta_qa_local.exists() or ruta_qa_rec.exists()) else "⏳ Pendiente", "Detalle": ruta_qa_rec.name if ruta_qa_rec.exists() else ruta_qa_local.name},
         {"Elemento": "Excel Aprobadas (Paso 4)", "Estado": "✅ Generado" if ruta_yt_aprob_local.exists() else "⏳ Pendiente", "Detalle": ruta_yt_aprob_local.name},
         {"Elemento": "Planillas generadas", "Estado": f"📊 {len(planillas_generadas)} archivo(s)", "Detalle": "salida/planillas/"},
         {"Elemento": "Audios MP3 etiquetados", "Estado": f"🎵 {len(mp3_existentes)} archivo(s)", "Detalle": "salida/audios_etiquetados/"},
